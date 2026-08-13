@@ -616,10 +616,40 @@ pub fn init(
         break :command config.command;
     };
 
+    // If the apprt surface supplies an external IO fd then we use the
+    // external termio backend: no subprocess is spawned and no pty is
+    // allocated. The embedder owns the other end of the fd and bridges
+    // the bytes to the real IO source.
+    const external_io_fd: ?std.posix.fd_t = fd: {
+        if (comptime @hasDecl(apprt.runtime.Surface, "externalIoFd")) {
+            break :fd rt_surface.externalIoFd();
+        }
+        break :fd null;
+    };
+
     // Start our IO implementation
     // This separate block ({}) is important because our errdefers must
     // be scoped here to be valid.
-    {
+    if (external_io_fd) |io_fd| {
+        var io_external = termio.External.init(.{ .fd = io_fd });
+        errdefer io_external.deinit();
+
+        // Initialize our IO mailbox
+        var io_mailbox = try termio.Mailbox.initSPSC(alloc);
+        errdefer io_mailbox.deinit(alloc);
+
+        try termio.Termio.init(&self.io, alloc, .{
+            .size = size,
+            .full_config = config,
+            .config = try termio.Termio.DerivedConfig.init(alloc, config),
+            .backend = .{ .external = io_external },
+            .mailbox = io_mailbox,
+            .renderer_state = &self.renderer_state,
+            .renderer_wakeup = render_thread.wakeup,
+            .renderer_mailbox = render_thread.mailbox,
+            .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+        });
+    } else {
         var env = rt_surface.defaultTermioEnv() catch |err| env: {
             // If an error occurs, we don't want to block surface startup.
             log.warn("error getting env map for surface err={}", .{err});
@@ -1291,6 +1321,7 @@ fn childExitedAbnormally(
     // Build up our command for the error message
     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
         .exec => |*exec| exec.subprocess.args,
+        .external => &.{},
     });
     const runtime_str = try std.fmt.allocPrint(alloc, "{d} ms", .{info.runtime_ms});
 

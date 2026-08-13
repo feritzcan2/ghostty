@@ -419,6 +419,10 @@ pub const Surface = struct {
     /// that getTitle works without the implementer needing to save it.
     title: ?[:0]const u8 = null,
 
+    /// If greater than zero, the fd for the external termio backend.
+    /// See Options.external_io_fd.
+    external_io_fd: c_int = -1,
+
     /// Surface initialization options.
     pub const Options = extern struct {
         /// The platform that this surface is being initialized for and
@@ -460,6 +464,14 @@ pub const Surface = struct {
 
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
+
+        /// If greater than zero, the surface uses the external termio
+        /// backend: all terminal IO happens on this fd, no process is
+        /// spawned, and no pty is allocated. Ownership of the fd
+        /// transfers to the surface. `command`, `env_vars`,
+        /// `working_directory`, `initial_input`, and
+        /// `wait_after_command` are ignored when set.
+        external_io_fd: c_int = -1,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
@@ -474,6 +486,7 @@ pub const Surface = struct {
             },
             .size = .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
+            .external_io_fd = opts.external_io_fd,
         };
 
         // Add ourselves to the list of surfaces on the app.
@@ -946,6 +959,13 @@ pub const Surface = struct {
             .working_directory = working_directory,
             .context = context,
         };
+    }
+
+    /// Returns the fd for the external termio backend, or null when the
+    /// surface uses the default exec backend. See Options.external_io_fd.
+    pub fn externalIoFd(self: *const Surface) ?std.posix.fd_t {
+        if (self.external_io_fd > 0) return @intCast(self.external_io_fd);
+        return null;
     }
 
     pub fn defaultTermioEnv(self: *const Surface) !std.process.EnvMap {
