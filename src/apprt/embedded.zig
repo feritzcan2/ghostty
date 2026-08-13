@@ -465,10 +465,10 @@ pub const Surface = struct {
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
 
-        /// If greater than zero, the surface uses the external termio
+        /// If non-negative, the surface uses the external termio
         /// backend: all terminal IO happens on this fd, no process is
         /// spawned, and no pty is allocated. Ownership of the fd
-        /// transfers to the surface. `command`, `env_vars`,
+        /// is duplicated by the surface and remains caller-owned. `command`, `env_vars`,
         /// `working_directory`, `initial_input`, and
         /// `wait_after_command` are ignored when set.
         external_io_fd: c_int = -1,
@@ -964,7 +964,7 @@ pub const Surface = struct {
     /// Returns the fd for the external termio backend, or null when the
     /// surface uses the default exec backend. See Options.external_io_fd.
     pub fn externalIoFd(self: *const Surface) ?std.posix.fd_t {
-        if (self.external_io_fd > 0) return @intCast(self.external_io_fd);
+        if (self.external_io_fd >= 0) return @intCast(self.external_io_fd);
         return null;
     }
 

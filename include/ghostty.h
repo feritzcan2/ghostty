@@ -450,9 +450,9 @@ typedef struct {
   const char* initial_input;
   bool wait_after_command;
   ghostty_surface_context_e context;
-  // If greater than zero, the surface performs all terminal IO on this
-  // fd and never spawns a process or allocates a pty. Ownership of the
-  // fd transfers to the surface. command/env/working_directory/
+  // If non-negative, the surface performs all terminal IO on this fd and
+  // never spawns a process or allocates a pty. The fd is duplicated during
+  // surface creation and remains caller-owned. command/env/working_directory/
   // initial_input/wait_after_command are ignored when set.
   int external_io_fd;
 } ghostty_surface_config_s;

@@ -39,3 +39,7 @@ renderer_mailbox: *renderer.Thread.Mailbox,
 
 /// The mailbox for sending the surface messages.
 surface_mailbox: apprt.surface.Mailbox,
+
+/// Whether configured initial input is sent when the IO thread starts.
+/// External embedders own their byte stream and disable this.
+initial_input: bool = true,

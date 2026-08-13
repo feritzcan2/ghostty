@@ -1,12 +1,5 @@
 //! External implements a termio backend that performs IO on a
-//! caller-supplied file descriptor instead of spawning a subprocess
-//! with a pty. The embedder owns the other end of the fd (typically a
-//! socketpair) and is responsible for bridging bytes to whatever is
-//! producing/consuming them (e.g. a remote pty owned by another
-//! process). This backend never spawns a process and never allocates
-//! a pty; as a result there is no child lifecycle: EOF handling,
-//! resize propagation to the real pty, and process exit semantics are
-//! all the embedder's responsibility.
+//! caller-supplied file descriptor instead of spawning a subprocess.
 const External = @This();
 
 const std = @import("std");
@@ -24,28 +17,28 @@ const SegmentedPool = @import("../datastruct/main.zig").SegmentedPool;
 
 const log = std.log.scoped(.io_external);
 
-/// The file descriptor we read output from and write input to. Owned
-/// by this backend after init: it is closed on thread data deinit.
-fd: posix.fd_t,
+/// Ghostty owns this duplicate until it is moved to ThreadData. The fd
+/// supplied by the embedder always remains caller-owned.
+fd: ?posix.fd_t,
 
 pub const Config = struct {
-    /// The fd used for all IO. Ownership transfers to the backend.
     fd: posix.fd_t,
 };
 
-pub fn init(cfg: Config) External {
-    return .{ .fd = cfg.fd };
+pub fn init(cfg: Config) !External {
+    if (cfg.fd < 0) return error.InvalidExternalFd;
+    const fd = try posix.dup(cfg.fd);
+    errdefer posix.close(fd);
+    const flags = try posix.fcntl(fd, posix.F.GETFD, 0);
+    _ = try posix.fcntl(fd, posix.F.SETFD, flags | posix.FD_CLOEXEC);
+    return .{ .fd = fd };
 }
 
 pub fn deinit(self: *External) void {
-    _ = self;
-    // The fd is closed by ThreadData.deinit since IO may still be
-    // in flight until the termio thread exits. If threadEnter was
-    // never reached the fd leaks; callers must not init this backend
-    // without starting termio.
+    if (self.fd) |fd| posix.close(fd);
+    self.fd = null;
 }
 
-/// See Exec.initTerminal: called before termio begins.
 pub fn initTerminal(self: *External, term: *terminal.Terminal) void {
     _ = self;
     _ = term;
@@ -57,88 +50,67 @@ pub fn threadEnter(
     io: *termio.Termio,
     td: *termio.Termio.ThreadData,
 ) !void {
-    _ = alloc;
+    const fd = self.fd orelse return error.ExternalFdAlreadyMoved;
 
-    // Create our pipe that we'll use to kill our read thread.
-    // pipe[0] is the read end, pipe[1] is the write end.
     const pipe = try internal_os.pipe();
     errdefer posix.close(pipe[0]);
     errdefer posix.close(pipe[1]);
 
-    // Setup our stream so that we can write.
-    var stream = xev.Stream.initFd(self.fd);
+    var stream = xev.Stream.initFd(fd);
     errdefer stream.deinit();
 
-    // Start our read thread. We reuse the exec backend's read thread
-    // implementation since it is already fd-generic.
+    const state = try alloc.create(State);
+    errdefer alloc.destroy(state);
+    state.* = .{};
+
     const read_thread = try std.Thread.spawn(
         .{},
-        if (builtin.os.tag == .windows)
-            termio.Exec.ReadThread.threadMainWindows
-        else
-            termio.Exec.ReadThread.threadMainPosix,
-        .{ self.fd, io, pipe[0] },
+        if (builtin.os.tag == .windows) threadMainWindows else threadMainPosix,
+        .{ fd, io, pipe[0], state },
     );
     read_thread.setName("io-reader") catch {};
 
-    // Setup our threaddata backend state to be our own
     td.backend = .{ .external = .{
-        .fd = self.fd,
+        .fd = fd,
         .write_stream = stream,
         .read_thread = read_thread,
         .read_thread_pipe = pipe[1],
+        .state = state,
     } };
+    self.fd = null;
 }
 
 pub fn threadExit(self: *External, td: *termio.Termio.ThreadData) void {
     _ = self;
     assert(td.backend == .external);
     const data = &td.backend.external;
+    data.state.stopping.store(true, .release);
 
-    // Quit our read thread.
     _ = posix.write(data.read_thread_pipe, "x") catch |err| switch (err) {
         error.BrokenPipe => {},
-        else => log.warn(
-            "error writing to read thread quit pipe err={}",
-            .{err},
-        ),
+        else => log.warn("error writing read-thread quit pipe err={}", .{err}),
     };
 
     if (comptime builtin.os.tag == .windows) {
-        // Interrupt the blocking read so the thread can see the quit
-        // message.
         if (internal_os.windows.kernel32.CancelIoEx(data.fd, null) == 0) {
             switch (internal_os.windows.kernel32.GetLastError()) {
                 .NOT_FOUND => {},
-                else => |err| log.warn(
-                    "error interrupting read thread err={}",
-                    .{err},
-                ),
+                else => |err| log.warn("error interrupting read thread err={}", .{err}),
             }
         }
     }
 
     data.read_thread.join();
+    data.state.exited.store(true, .release);
 }
 
-pub fn focusGained(
-    self: *External,
-    td: *termio.Termio.ThreadData,
-    focused: bool,
-) !void {
+pub fn focusGained(self: *External, td: *termio.Termio.ThreadData, focused: bool) !void {
     _ = self;
     _ = td;
     _ = focused;
 }
 
-/// The terminal grid changed. There is no local pty to notify; the
-/// embedder observes size changes through the apprt surface and is
-/// responsible for propagating them to the real pty owner.
-pub fn resize(
-    self: *External,
-    grid_size: renderer.GridSize,
-    screen_size: renderer.ScreenSize,
-) !void {
+pub fn resize(self: *External, grid_size: renderer.GridSize, screen_size: renderer.ScreenSize) !void {
     _ = self;
     _ = grid_size;
     _ = screen_size;
@@ -167,19 +139,16 @@ pub fn queueWrite(
 ) !void {
     _ = self;
     const external = &td.backend.external;
+    if (external.state.exited.load(.acquire)) return error.ExternalIoClosed;
 
-    // We go through and chunk the data if necessary to fit into
-    // our cached buffers that we can queue to the stream.
     var i: usize = 0;
     while (i < data.len) {
         const req = try external.write_req_pool.getGrow(alloc);
+        errdefer external.write_req_pool.put();
         const buf = try external.write_buf_pool.getGrow(alloc);
+        errdefer external.write_buf_pool.put();
         const slice = slice: {
-            // The maximum end index is either the end of our data or
-            // the end of our buffer, whichever is smaller.
             const max = @min(data.len, i + buf.len);
-
-            // Fast
             if (!linefeed) {
                 fastmem.copy(u8, buf, data[i..max]);
                 const len = max - i;
@@ -187,24 +156,19 @@ pub fn queueWrite(
                 break :slice buf[0..len];
             }
 
-            // Slow, have to replace \r with \r\n
             var buf_i: usize = 0;
             while (i < data.len and buf_i < buf.len - 1) {
                 const ch = data[i];
                 i += 1;
-
                 if (ch != '\r') {
                     buf[buf_i] = ch;
                     buf_i += 1;
                     continue;
                 }
-
-                // CRLF
                 buf[buf_i] = '\r';
                 buf[buf_i + 1] = '\n';
                 buf_i += 2;
             }
-
             break :slice buf[0..buf_i];
         };
 
@@ -231,55 +195,172 @@ fn fdWrite(
     const td = td_.?;
     td.write_req_pool.put();
     td.write_buf_pool.put();
-
     _ = r catch |err| {
-        log.err("write error: {}", .{err});
+        log.err("external write error: {}", .{err});
+        markExited(td.state);
         return .disarm;
     };
-
     return .disarm;
 }
 
-/// The thread local data for the external implementation.
-pub const ThreadData = struct {
-    // The preallocation size for the write request pool. This should be
-    // big enough to satisfy most write requests. It must be a power of 2.
-    const WRITE_REQ_PREALLOC = std.math.pow(usize, 2, 5);
+const State = struct {
+    exited: std.atomic.Value(bool) = .init(false),
+    stopping: std.atomic.Value(bool) = .init(false),
+    notified: std.atomic.Value(bool) = .init(false),
+};
 
-    /// The IO fd. Owned by us; closed on deinit.
+fn markExited(state: *State) void {
+    state.exited.store(true, .release);
+}
+
+const ReadResult = enum { stopped, eof, failed };
+const ReadContext = struct { io: *termio.Termio };
+
+fn processRead(ctx: *ReadContext, bytes: []const u8) void {
+    ctx.io.processOutput(bytes);
+}
+
+/// POSIX read loop with a bounded read budget. Checking the quit pipe after
+/// at most 64 KiB prevents sustained output from starving surface teardown.
+fn readLoopPosix(
     fd: posix.fd_t,
+    quit: posix.fd_t,
+    ctx: anytype,
+    comptime consume: fn (@TypeOf(ctx), []const u8) void,
+) ReadResult {
+    var pollfds: [2]posix.pollfd = .{
+        .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = quit, .events = posix.POLL.IN, .revents = 0 },
+    };
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        _ = posix.poll(&pollfds, -1) catch return .failed;
+        if (pollfds[1].revents & (posix.POLL.IN | posix.POLL.HUP) != 0) return .stopped;
 
-    /// The data stream is the main IO for the fd.
+        var reads: usize = 0;
+        while (reads < 64) : (reads += 1) {
+            const n = posix.read(fd, &buf) catch |err| switch (err) {
+                error.WouldBlock => break,
+                error.NotOpenForReading, error.InputOutput => return .eof,
+                else => return .failed,
+            };
+            if (n == 0) return .eof;
+            consume(ctx, buf[0..n]);
+        }
+
+        pollfds[0].revents = 0;
+        pollfds[1].revents = 0;
+        _ = posix.poll(&pollfds, 0) catch return .failed;
+        if (pollfds[1].revents & (posix.POLL.IN | posix.POLL.HUP) != 0) return .stopped;
+        if (pollfds[0].revents & posix.POLL.HUP != 0 and pollfds[0].revents & posix.POLL.IN == 0) return .eof;
+    }
+}
+
+fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, state: *State) void {
+    defer posix.close(quit);
+    if (builtin.os.tag.isDarwin()) internal_os.macos.pthread_setname_np(&"io-reader".*);
+    const flags = posix.fcntl(fd, posix.F.GETFL, 0) catch 0;
+    _ = posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true }))) catch {};
+    var ctx: ReadContext = .{ .io = io };
+    const result = readLoopPosix(fd, quit, &ctx, processRead);
+    if (result != .stopped and !state.stopping.load(.acquire)) {
+        markExited(state);
+        if (state.notified.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+            _ = io.surface_mailbox.push(.{ .close = {} }, .{ .instant = {} });
+        }
+    }
+}
+
+fn threadMainWindows(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, state: *State) void {
+    // The external C ABI is currently supported only for POSIX fds. Keep the
+    // existing Windows reader available so non-Darwin builds continue to typecheck.
+    _ = state;
+    termio.Exec.ReadThread.threadMainWindows(fd, io, quit);
+}
+
+pub const ThreadData = struct {
+    const WRITE_REQ_PREALLOC = std.math.pow(usize, 2, 5);
+    fd: posix.fd_t,
     write_stream: xev.Stream,
-
-    /// This is the pool of available (unused) write requests. If you
-    /// grab one from the pool, you must put it back when you're done!
     write_req_pool: SegmentedPool(xev.WriteRequest, WRITE_REQ_PREALLOC) = .{},
-
-    /// The pool of available buffers for writing to the fd.
     write_buf_pool: SegmentedPool([64]u8, WRITE_REQ_PREALLOC) = .{},
-
-    /// The write queue for the data stream.
     write_queue: xev.WriteQueue = .{},
-
-    /// Reader thread state
     read_thread: std.Thread,
     read_thread_pipe: posix.fd_t,
+    state: *State,
 
     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
         posix.close(self.read_thread_pipe);
-
-        // Clear our write pools. We know we aren't ever going to do
-        // any more IO since we stop our data stream below so we can
-        // just drop this.
         self.write_req_pool.deinit(alloc);
         self.write_buf_pool.deinit(alloc);
-
-        // Stop our write stream
         self.write_stream.deinit();
-
-        // Close the IO fd. The read thread has already been joined by
-        // threadExit so nothing else references it.
         posix.close(self.fd);
+        alloc.destroy(self.state);
     }
 };
+
+fn testSocketPair() ![2]posix.fd_t {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    return fds;
+}
+
+test "external duplicates fd with cloexec and deinit closes only duplicate" {
+    const fds = try testSocketPair();
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    var external = try External.init(.{ .fd = fds[0] });
+    const owned = external.fd.?;
+    try std.testing.expect(owned != fds[0]);
+    const flags = try posix.fcntl(owned, posix.F.GETFD, 0);
+    try std.testing.expect(flags & posix.FD_CLOEXEC != 0);
+    external.deinit();
+    _ = try posix.write(fds[0], "x");
+}
+
+test "external rejects invalid fd" {
+    try std.testing.expectError(error.InvalidExternalFd, External.init(.{ .fd = -1 }));
+}
+
+test "external read loop observes eof" {
+    const fds = try testSocketPair();
+    const quit = try internal_os.pipe();
+    defer posix.close(quit[1]);
+    posix.close(fds[1]);
+    const Counter = struct {
+        fn consume(_: *@This(), _: []const u8) void {}
+    };
+    var counter: Counter = .{};
+    try std.testing.expectEqual(ReadResult.eof, readLoopPosix(fds[0], quit[0], &counter, Counter.consume));
+    posix.close(fds[0]);
+    posix.close(quit[0]);
+}
+
+test "external read loop shutdown is bounded under sustained output" {
+    const fds = try testSocketPair();
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    const quit = try internal_os.pipe();
+    defer posix.close(quit[1]);
+    const Context = struct {
+        bytes: std.atomic.Value(usize) = .init(0),
+        fn consume(self: *@This(), data: []const u8) void {
+            _ = self.bytes.fetchAdd(data.len, .monotonic);
+        }
+    };
+    var ctx: Context = .{};
+    const Runner = struct {
+        fn run(fd: posix.fd_t, q: posix.fd_t, c: *Context) void {
+            const result = readLoopPosix(fd, q, c, Context.consume);
+            std.debug.assert(result == .stopped);
+            posix.close(q);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{ fds[0], quit[0], &ctx });
+    var payload: [4096]u8 = @splat('x');
+    for (0..64) |_| _ = posix.write(fds[1], &payload) catch break;
+    _ = try posix.write(quit[1], "x");
+    thread.join();
+    try std.testing.expect(ctx.bytes.load(.acquire) > 0);
+}
