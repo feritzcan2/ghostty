@@ -88,6 +88,13 @@ pub fn initShared(
     });
     _ = try deps.add(lib);
 
+    // The static xcframework consumer (the macOS app) links these; a
+    // standalone shared library must link them itself.
+    if (deps.config.target.result.os.tag.isDarwin()) {
+        lib.linkFramework("Metal");
+        lib.linkFramework("AppKit");
+    }
+
     // Get our debug symbols
     const dsymutil: ?std.Build.LazyPath = dsymutil: {
         if (!deps.config.target.result.os.tag.isDarwin()) {

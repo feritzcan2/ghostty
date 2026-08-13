@@ -142,6 +142,13 @@ pub fn build(b: *std.Build) !void {
             libghostty_shared.installHeader(); // Only need one header
             libghostty_shared.install("libghostty.so");
             libghostty_static.install("libghostty.a");
+        } else {
+            // Install the shared library on macOS for embedders that
+            // link libghostty directly instead of via the xcframework
+            // (avoids Xcode libtool silently dropping unaligned archive
+            // members when flattening the static fat archive).
+            libghostty_shared.installHeader();
+            libghostty_shared.install("libghostty.dylib");
         }
     }
 
