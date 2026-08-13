@@ -12,6 +12,7 @@ const fastmem = @import("../fastmem.zig");
 const renderer = @import("../renderer.zig");
 const terminal = @import("../terminal/main.zig");
 const termio = @import("../termio.zig");
+const apprt = @import("../apprt.zig");
 const internal_os = @import("../os/main.zig");
 const SegmentedPool = @import("../datastruct/main.zig").SegmentedPool;
 
@@ -61,7 +62,7 @@ pub fn threadEnter(
 
     const state = try alloc.create(State);
     errdefer alloc.destroy(state);
-    state.* = .{};
+    state.* = .{ .surface_mailbox = io.surface_mailbox };
 
     const read_thread = try std.Thread.spawn(
         .{},
@@ -197,13 +198,14 @@ fn fdWrite(
     td.write_buf_pool.put();
     _ = r catch |err| {
         log.err("external write error: {}", .{err});
-        markExited(td.state);
+        notifyExited(td.state);
         return .disarm;
     };
     return .disarm;
 }
 
 const State = struct {
+    surface_mailbox: apprt.surface.Mailbox,
     exited: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     notified: std.atomic.Value(bool) = .init(false),
@@ -211,6 +213,14 @@ const State = struct {
 
 fn markExited(state: *State) void {
     state.exited.store(true, .release);
+}
+
+fn notifyExited(state: *State) void {
+    markExited(state);
+    if (state.stopping.load(.acquire)) return;
+    if (state.notified.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        _ = state.surface_mailbox.push(.{ .close = {} }, .{ .instant = {} });
+    }
 }
 
 const ReadResult = enum { stopped, eof, failed };
@@ -228,6 +238,12 @@ fn readLoopPosix(
     ctx: anytype,
     comptime consume: fn (@TypeOf(ctx), []const u8) void,
 ) ReadResult {
+    const flags = posix.fcntl(fd, posix.F.GETFL, 0) catch return .failed;
+    _ = posix.fcntl(
+        fd,
+        posix.F.SETFL,
+        flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })),
+    ) catch return .failed;
     var pollfds: [2]posix.pollfd = .{
         .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = quit, .events = posix.POLL.IN, .revents = 0 },
@@ -259,23 +275,18 @@ fn readLoopPosix(
 fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, state: *State) void {
     defer posix.close(quit);
     if (builtin.os.tag.isDarwin()) internal_os.macos.pthread_setname_np(&"io-reader".*);
-    const flags = posix.fcntl(fd, posix.F.GETFL, 0) catch 0;
-    _ = posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true }))) catch {};
     var ctx: ReadContext = .{ .io = io };
     const result = readLoopPosix(fd, quit, &ctx, processRead);
     if (result != .stopped and !state.stopping.load(.acquire)) {
-        markExited(state);
-        if (state.notified.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-            _ = io.surface_mailbox.push(.{ .close = {} }, .{ .instant = {} });
-        }
+        notifyExited(state);
     }
 }
 
 fn threadMainWindows(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, state: *State) void {
     // The external C ABI is currently supported only for POSIX fds. Keep the
     // existing Windows reader available so non-Darwin builds continue to typecheck.
-    _ = state;
     termio.Exec.ReadThread.threadMainWindows(fd, io, quit);
+    notifyExited(state);
 }
 
 pub const ThreadData = struct {
