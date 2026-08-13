@@ -422,6 +422,8 @@ pub const Surface = struct {
     /// If greater than zero, the fd for the external termio backend.
     /// See Options.external_io_fd.
     external_io_fd: c_int = -1,
+    external_io_consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void = null,
+    external_io_userdata: ?*anyopaque = null,
 
     /// Surface initialization options.
     pub const Options = extern struct {
@@ -472,6 +474,12 @@ pub const Surface = struct {
         /// `working_directory`, `initial_input`, and
         /// `wait_after_command` are ignored when set.
         external_io_fd: c_int = -1,
+
+        /// Called from Ghostty's IO reader thread after exactly `bytes` bytes
+        /// have been processed by the VT parser. The callback must be
+        /// thread-safe and must not call back into libghostty.
+        external_io_consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void = null,
+        external_io_userdata: ?*anyopaque = null,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
@@ -487,6 +495,8 @@ pub const Surface = struct {
             .size = .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
             .external_io_fd = opts.external_io_fd,
+            .external_io_consumed = opts.external_io_consumed,
+            .external_io_userdata = opts.external_io_userdata,
         };
 
         // Add ourselves to the list of surfaces on the app.
@@ -966,6 +976,16 @@ pub const Surface = struct {
     pub fn externalIoFd(self: *const Surface) ?std.posix.fd_t {
         if (self.external_io_fd >= 0) return @intCast(self.external_io_fd);
         return null;
+    }
+
+    pub fn externalIoConsumed(self: *const Surface) struct {
+        callback: ?*const fn (?*anyopaque, usize) callconv(.c) void,
+        userdata: ?*anyopaque,
+    } {
+        return .{
+            .callback = self.external_io_consumed,
+            .userdata = self.external_io_userdata,
+        };
     }
 
     pub fn defaultTermioEnv(self: *const Surface) !std.process.EnvMap {

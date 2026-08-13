@@ -455,6 +455,11 @@ typedef struct {
   // surface creation and remains caller-owned. command/env/working_directory/
   // initial_input/wait_after_command are ignored when set.
   int external_io_fd;
+  // Optional callback invoked from Ghostty's IO reader thread after bytes
+  // have been processed by the VT parser. It must be thread-safe and must
+  // not call back into libghostty.
+  void (*external_io_consumed_cb)(void* userdata, size_t bytes);
+  void* external_io_userdata;
 } ghostty_surface_config_s;
 
 typedef struct {

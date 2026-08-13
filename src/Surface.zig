@@ -632,7 +632,15 @@ pub fn init(
     {
         var io_backend: termio.Backend = backend: {
             if (external_io_fd) |io_fd| {
-                break :backend .{ .external = try termio.External.init(.{ .fd = io_fd }) };
+                const consumed = if (comptime @hasDecl(apprt.runtime.Surface, "externalIoConsumed"))
+                    rt_surface.externalIoConsumed()
+                else
+                    .{ .callback = null, .userdata = null };
+                break :backend .{ .external = try termio.External.init(.{
+                    .fd = io_fd,
+                    .consumed = consumed.callback,
+                    .userdata = consumed.userdata,
+                }) };
             } else {
                 var env = rt_surface.defaultTermioEnv() catch |err| env: {
                     // If an error occurs, we don't want to block surface startup.

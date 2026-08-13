@@ -21,9 +21,13 @@ const log = std.log.scoped(.io_external);
 /// Ghostty owns this duplicate until it is moved to ThreadData. The fd
 /// supplied by the embedder always remains caller-owned.
 fd: ?posix.fd_t,
+consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void,
+userdata: ?*anyopaque,
 
 pub const Config = struct {
     fd: posix.fd_t,
+    consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void = null,
+    userdata: ?*anyopaque = null,
 };
 
 pub fn init(cfg: Config) !External {
@@ -34,7 +38,11 @@ pub fn init(cfg: Config) !External {
     errdefer posix.close(fd);
     const flags = try posix.fcntl(fd, posix.F.GETFD, 0);
     _ = try posix.fcntl(fd, posix.F.SETFD, flags | posix.FD_CLOEXEC);
-    return .{ .fd = fd };
+    return .{
+        .fd = fd,
+        .consumed = cfg.consumed,
+        .userdata = cfg.userdata,
+    };
 }
 
 pub fn deinit(self: *External) void {
@@ -64,7 +72,11 @@ pub fn threadEnter(
 
     const state = try alloc.create(State);
     errdefer alloc.destroy(state);
-    state.* = .{ .surface_mailbox = io.surface_mailbox };
+    state.* = .{
+        .surface_mailbox = io.surface_mailbox,
+        .consumed = self.consumed,
+        .userdata = self.userdata,
+    };
 
     const read_thread = try std.Thread.spawn(
         .{},
@@ -208,6 +220,8 @@ fn fdWrite(
 
 const State = struct {
     surface_mailbox: apprt.surface.Mailbox,
+    consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void,
+    userdata: ?*anyopaque,
     exited: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     notified: std.atomic.Value(bool) = .init(false),
@@ -226,10 +240,18 @@ fn notifyExited(state: *State) void {
 }
 
 const ReadResult = enum { stopped, eof, failed };
-const ReadContext = struct { io: *termio.Termio };
+const ReadContext = struct {
+    io: *termio.Termio,
+    state: *State,
+};
 
 fn processRead(ctx: *ReadContext, bytes: []const u8) void {
     ctx.io.processOutput(bytes);
+    notifyConsumed(ctx.state, bytes.len);
+}
+
+fn notifyConsumed(state: *State, bytes: usize) void {
+    if (state.consumed) |callback| callback(state.userdata, bytes);
 }
 
 /// POSIX read loop with a bounded read budget. Checking the quit pipe after
@@ -277,7 +299,7 @@ fn readLoopPosix(
 fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, state: *State) void {
     defer posix.close(quit);
     if (builtin.os.tag.isDarwin()) internal_os.macos.pthread_setname_np(&"io-reader".*);
-    var ctx: ReadContext = .{ .io = io };
+    var ctx: ReadContext = .{ .io = io, .state = state };
     const result = readLoopPosix(fd, quit, &ctx, processRead);
     if (result != .stopped and !state.stopping.load(.acquire)) {
         notifyExited(state);
@@ -387,4 +409,23 @@ test "external read loop shutdown is bounded under sustained output" {
     _ = try posix.write(quit[1], "x");
     thread.join();
     try std.testing.expect(ctx.bytes.load(.acquire) > 0);
+}
+
+test "external consumed callback reports exact processed byte counts" {
+    const Counter = struct {
+        value: usize = 0,
+        fn callback(userdata: ?*anyopaque, bytes: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.value += bytes;
+        }
+    };
+    var counter: Counter = .{};
+    var state: State = .{
+        .surface_mailbox = undefined,
+        .consumed = Counter.callback,
+        .userdata = &counter,
+    };
+    notifyConsumed(&state, 17);
+    notifyConsumed(&state, 29);
+    try std.testing.expectEqual(@as(usize, 46), counter.value);
 }
