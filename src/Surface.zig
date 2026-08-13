@@ -629,57 +629,59 @@ pub fn init(
 
     // Construct the backend first, then initialize the shared Termio state in
     // one ownership path so error cleanup is identical for both backends.
-    var io_backend: termio.Backend = backend: {
-        if (external_io_fd) |io_fd| {
-            break :backend .{ .external = try termio.External.init(.{ .fd = io_fd }) };
-        } else {
-            var env = rt_surface.defaultTermioEnv() catch |err| env: {
-                // If an error occurs, we don't want to block surface startup.
-                log.warn("error getting env map for surface err={}", .{err});
-                break :env internal_os.getEnvMap(alloc) catch
-                    std.process.EnvMap.init(alloc);
-            };
-            errdefer env.deinit();
+    {
+        var io_backend: termio.Backend = backend: {
+            if (external_io_fd) |io_fd| {
+                break :backend .{ .external = try termio.External.init(.{ .fd = io_fd }) };
+            } else {
+                var env = rt_surface.defaultTermioEnv() catch |err| env: {
+                    // If an error occurs, we don't want to block surface startup.
+                    log.warn("error getting env map for surface err={}", .{err});
+                    break :env internal_os.getEnvMap(alloc) catch
+                        std.process.EnvMap.init(alloc);
+                };
+                errdefer env.deinit();
 
-            // don't leak GHOSTTY_LOG to any subprocesses
-            env.remove("GHOSTTY_LOG");
+                // don't leak GHOSTTY_LOG to any subprocesses
+                env.remove("GHOSTTY_LOG");
 
-            // Initialize our IO backend
-            const io_exec = try termio.Exec.init(alloc, .{
-                .command = command,
-                .env = env,
-                .env_override = config.env,
-                .shell_integration = config.@"shell-integration",
-                .shell_integration_features = config.@"shell-integration-features",
-                .cursor_blink = config.@"cursor-style-blink",
-                .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
-                .resources_dir = global_state.resources_dir.host(),
-                .term = config.term,
-                .rt_pre_exec_info = .init(config),
-                .rt_post_fork_info = .init(config),
-            });
-            break :backend .{ .exec = io_exec };
-        }
-    };
-    errdefer io_backend.deinit();
+                // Initialize our IO backend
+                const io_exec = try termio.Exec.init(alloc, .{
+                    .command = command,
+                    .env = env,
+                    .env_override = config.env,
+                    .shell_integration = config.@"shell-integration",
+                    .shell_integration_features = config.@"shell-integration-features",
+                    .cursor_blink = config.@"cursor-style-blink",
+                    .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
+                    .resources_dir = global_state.resources_dir.host(),
+                    .term = config.term,
+                    .rt_pre_exec_info = .init(config),
+                    .rt_post_fork_info = .init(config),
+                });
+                break :backend .{ .exec = io_exec };
+            }
+        };
+        errdefer io_backend.deinit();
 
-    var io_mailbox = try termio.Mailbox.initSPSC(alloc);
-    errdefer io_mailbox.deinit(alloc);
-    var io_config = try termio.Termio.DerivedConfig.init(alloc, config);
-    errdefer io_config.deinit();
+        var io_mailbox = try termio.Mailbox.initSPSC(alloc);
+        errdefer io_mailbox.deinit(alloc);
+        var io_config = try termio.Termio.DerivedConfig.init(alloc, config);
+        errdefer io_config.deinit();
 
-    try termio.Termio.init(&self.io, alloc, .{
-        .size = size,
-        .full_config = config,
-        .config = io_config,
-        .backend = io_backend,
-        .mailbox = io_mailbox,
-        .renderer_state = &self.renderer_state,
-        .renderer_wakeup = render_thread.wakeup,
-        .renderer_mailbox = render_thread.mailbox,
-        .surface_mailbox = .{ .surface = self, .app = app_mailbox },
-        .initial_input = external_io_fd == null,
-    });
+        try termio.Termio.init(&self.io, alloc, .{
+            .size = size,
+            .full_config = config,
+            .config = io_config,
+            .backend = io_backend,
+            .mailbox = io_mailbox,
+            .renderer_state = &self.renderer_state,
+            .renderer_wakeup = render_thread.wakeup,
+            .renderer_mailbox = render_thread.mailbox,
+            .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+            .initial_input = external_io_fd == null,
+        });
+    }
     // Outside the block, IO has now taken ownership of our temporary state
     // so we can just defer this and not the subcomponents.
     errdefer self.io.deinit();

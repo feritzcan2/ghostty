@@ -28,7 +28,9 @@ pub const Config = struct {
 
 pub fn init(cfg: Config) !External {
     if (cfg.fd < 0) return error.InvalidExternalFd;
-    const fd = try posix.dup(cfg.fd);
+    const duplicate = std.c.dup(cfg.fd);
+    if (posix.errno(duplicate) != .SUCCESS) return error.InvalidExternalFd;
+    const fd: posix.fd_t = @intCast(duplicate);
     errdefer posix.close(fd);
     const flags = try posix.fcntl(fd, posix.F.GETFD, 0);
     _ = try posix.fcntl(fd, posix.F.SETFD, flags | posix.FD_CLOEXEC);
@@ -332,6 +334,17 @@ test "external duplicates fd with cloexec and deinit closes only duplicate" {
 
 test "external rejects invalid fd" {
     try std.testing.expectError(error.InvalidExternalFd, External.init(.{ .fd = -1 }));
+
+    const pipe = try internal_os.pipe();
+    posix.close(pipe[0]);
+    defer posix.close(pipe[1]);
+    var unexpectedly_open = false;
+    if (External.init(.{ .fd = pipe[0] })) |value| {
+        var external = value;
+        external.deinit();
+        unexpectedly_open = true;
+    } else |_| {}
+    try std.testing.expect(!unexpectedly_open);
 }
 
 test "external read loop observes eof" {
