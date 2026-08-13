@@ -147,8 +147,12 @@ pub fn build(b: *std.Build) !void {
             // link libghostty directly instead of via the xcframework
             // (avoids Xcode libtool silently dropping unaligned archive
             // members when flattening the static fat archive).
-            libghostty_shared.installHeader();
-            libghostty_shared.install("libghostty.dylib");
+            const install_shared = if (config.xcframework_target == .universal)
+                try buildpkg.GhosttyLib.initMacOSUniversalShared(b, &deps)
+            else
+                libghostty_shared;
+            install_shared.installHeader();
+            install_shared.install("libghostty.dylib");
         }
     }
 
