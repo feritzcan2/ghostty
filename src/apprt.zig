@@ -54,6 +54,7 @@ pub const Surface = runtime.Surface;
 test {
     _ = Runtime;
     _ = runtime;
+    if (@import("builtin").target.os.tag == .macos) _ = embedded;
     _ = action;
     _ = structs;
 }
