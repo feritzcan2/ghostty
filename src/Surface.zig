@@ -648,59 +648,83 @@ pub fn init(
         .config_conditional_state = app.config_conditional_state,
     };
 
-    // The command we're going to execute
+    // If the apprt surface supplies an external IO fd then we use the
+    // external termio backend: no subprocess is spawned and no pty is
+    // allocated. The embedder owns the other end of the fd and bridges
+    // the bytes to the real IO source.
+    const external_io_fd: ?std.posix.fd_t = fd: {
+        if (comptime @hasDecl(apprt.runtime.Surface, "externalIoFd")) {
+            break :fd rt_surface.externalIoFd();
+        }
+        break :fd null;
+    };
+
+    // External surfaces are renderers for an embedder-owned byte stream. They
+    // must not consume exec-only first-surface command or title semantics.
     const command: ?configpkg.Command = command: {
+        if (external_io_fd != null) break :command null;
         if (app.first) {
-            if (config.@"initial-command") |command| {
-                break :command command;
-            }
+            if (config.@"initial-command") |initial| break :command initial;
         }
         break :command config.command;
     };
 
-    // Start our IO implementation
-    // This separate block ({}) is important because our errdefers must
-    // be scoped here to be valid.
+    // Construct the backend first, then initialize the shared Termio state in
+    // one ownership path so error cleanup is identical for both backends.
     {
-        // Exec.init takes ownership of the env even if it fails, so the
-        // errdefer for it must not reach past the call.
-        const env = termio_env: {
-            var env = rt_surface.defaultTermioEnv() catch |err| env: {
-                // If an error occurs, we don't want to block surface startup.
-                log.warn("error getting env map for surface err={}", .{err});
-                break :env global.environMap() catch std.process.Environ.Map.init(alloc);
+        var io_backend: termio.Backend = backend: {
+            if (external_io_fd) |io_fd| {
+                const consumed = if (comptime @hasDecl(apprt.runtime.Surface, "externalIoConsumed"))
+                    rt_surface.externalIoConsumed()
+                else
+                    .{ .callback = null, .userdata = null };
+                break :backend .{ .external = try termio.External.init(.{
+                    .fd = io_fd,
+                    .consumed = consumed.callback,
+                    .userdata = consumed.userdata,
+                }) };
+            }
+
+            // Exec.init takes ownership of the env even if it fails, so the
+            // errdefer for it must not reach past the call.
+            const env = termio_env: {
+                var env = rt_surface.defaultTermioEnv() catch |err| env: {
+                    // If an error occurs, we don't want to block surface startup.
+                    log.warn("error getting env map for surface err={}", .{err});
+                    break :env global.environMap() catch std.process.Environ.Map.init(alloc);
+                };
+                errdefer env.deinit();
+
+                // don't leak GHOSTTY_LOG to any subprocesses
+                _ = env.orderedRemove("GHOSTTY_LOG");
+
+                var buf: [18]u8 = undefined;
+                try env.put(
+                    "GHOSTTY_SURFACE_ID",
+                    std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
+                );
+
+                break :termio_env env;
             };
-            errdefer env.deinit();
 
-            // don't leak GHOSTTY_LOG to any subprocesses
-            _ = env.orderedRemove("GHOSTTY_LOG");
-
-            var buf: [18]u8 = undefined;
-            try env.put(
-                "GHOSTTY_SURFACE_ID",
-                std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
-            );
-
-            break :termio_env env;
+            // Initialize our IO backend
+            const io_exec = try termio.Exec.init(alloc, .{
+                .command = command,
+                .env = env,
+                .env_override = config.env,
+                .shell_integration = config.@"shell-integration",
+                .shell_integration_features = config.@"shell-integration-features",
+                .cursor_blink = config.@"cursor-style-blink",
+                .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
+                .resources_dir = global.resourcesDir().host(),
+                .term = config.term,
+                .rt_pre_exec_info = .init(config),
+                .rt_post_fork_info = .init(config),
+            });
+            break :backend .{ .exec = io_exec };
         };
+        errdefer io_backend.deinit();
 
-        // Initialize our IO backend
-        var io_exec = try termio.Exec.init(alloc, .{
-            .command = command,
-            .env = env,
-            .env_override = config.env,
-            .shell_integration = config.@"shell-integration",
-            .shell_integration_features = config.@"shell-integration-features",
-            .cursor_blink = config.@"cursor-style-blink",
-            .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
-            .resources_dir = global.resourcesDir().host(),
-            .term = config.term,
-            .rt_pre_exec_info = .init(config),
-            .rt_post_fork_info = .init(config),
-        });
-        errdefer io_exec.deinit();
-
-        // Initialize our IO mailbox
         var io_mailbox = try termio.Mailbox.initSPSC(alloc);
         errdefer io_mailbox.deinit(alloc);
 
@@ -712,12 +736,13 @@ pub fn init(
             .size = size,
             .full_config = config,
             .config = io_config,
-            .backend = .{ .exec = io_exec },
+            .backend = io_backend,
             .mailbox = io_mailbox,
             .renderer_state = &self.renderer_state,
             .renderer_wakeup = render_thread.wakeup,
             .renderer_mailbox = render_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+            .initial_input = external_io_fd == null,
         });
     }
     // Outside the block, IO has now taken ownership of our temporary state
@@ -823,7 +848,7 @@ pub fn init(
     };
 
     // We are no longer the first surface
-    app.first = false;
+    if (external_io_fd == null) app.first = false;
 }
 
 pub fn deinit(self: *Surface) void {
@@ -1386,6 +1411,7 @@ fn childExitedAbnormally(
     // Build up our command for the error message
     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
         .exec => |*exec| exec.subprocess.args,
+        .external => &.{},
     });
     const runtime_str = try alloc.print("{d} ms", .{info.runtime_ms});
 

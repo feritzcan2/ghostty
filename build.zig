@@ -234,6 +234,17 @@ pub fn build(b: *std.Build) !void {
                 lib_shared.install("ghostty-internal.so");
                 lib_static.install("ghostty-internal.a");
             }
+        } else {
+            // Install the shared library on macOS for embedders that
+            // link libghostty directly instead of via the xcframework
+            // (avoids Xcode libtool silently dropping unaligned archive
+            // members when flattening the static fat archive).
+            const install_shared = if (config.xcframework_target == .universal)
+                try buildpkg.GhosttyLib.initMacOSUniversalShared(b, &deps)
+            else
+                lib_shared;
+            install_shared.installHeader();
+            install_shared.install("libghostty.dylib");
         }
     }
 

@@ -147,6 +147,13 @@ pub fn initShared(
         lib.root_module.linkSystemLibrary("libucrt", dynamic_link_opts);
     }
 
+    // The static xcframework consumer (the macOS app) links these; a
+    // standalone shared library must link them itself.
+    if (deps.config.target.result.os.tag.isDarwin()) {
+        lib.root_module.linkFramework("Metal", .{});
+        lib.root_module.linkFramework("AppKit", .{});
+    }
+
     // Get our debug symbols
     const dsymutil: ?std.Build.LazyPath = dsymutil: {
         if (!deps.config.target.result.os.tag.isDarwin()) {
@@ -204,6 +211,39 @@ pub fn initMacOSUniversal(
 
         // You can't run dsymutil on a universal binary, you have to
         // do it on the individual binaries.
+        .dsym = null,
+        .pkg_config = null,
+        .pkg_config_static = null,
+    };
+}
+
+/// Build a universal macOS shared library for embedders. The upstream
+/// xcframework path uses a universal static archive; TermLoop's Electron
+/// addon needs the dylib form because Xcode 26 libtool drops unaligned
+/// members while flattening Zig-produced archives.
+pub fn initMacOSUniversalShared(
+    b: *std.Build,
+    original_deps: *const SharedDeps,
+) !GhosttyLib {
+    const aarch64 = try initShared(b, &try original_deps.retarget(
+        b,
+        Config.genericMacOSTarget(b, .aarch64),
+    ));
+    const x86_64 = try initShared(b, &try original_deps.retarget(
+        b,
+        Config.genericMacOSTarget(b, .x86_64),
+    ));
+
+    const universal = LipoStep.create(b, .{
+        .name = "ghostty shared",
+        .out_name = "libghostty.dylib",
+        .input_a = aarch64.output,
+        .input_b = x86_64.output,
+    });
+
+    return .{
+        .step = universal.step,
+        .output = universal.output,
         .dsym = null,
         .pkg_config = null,
         .pkg_config_static = null,

@@ -327,10 +327,10 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .xt_checksum_report = opts.config.xt_checksum_report,
     };
 
-    const thread_enter_state = try ThreadEnterState.create(
-        alloc,
-        opts.full_config,
-    );
+    const thread_enter_state = if (opts.initial_input)
+        try ThreadEnterState.create(alloc, opts.full_config)
+    else
+        null;
 
     self.* = .{
         .alloc = alloc,

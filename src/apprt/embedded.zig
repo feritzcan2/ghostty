@@ -444,6 +444,32 @@ pub const EnvVar = extern struct {
     value: [*:0]const u8,
 };
 
+fn externalSurfaceSize(platform: Platform, scale: f64) ?apprt.SurfaceSize {
+    if (comptime builtin.target.os.tag != .macos) return null;
+    const view = switch (platform) {
+        .macos => |v| v.nsview,
+        .ios => return null,
+    };
+    const bounds = view.msgSend(@import("macos").graphics.Rect, objc.sel("bounds"), .{});
+    return surfaceSizeInPixels(bounds.size.width, bounds.size.height, scale);
+}
+
+fn surfaceSizeInPixels(width: f64, height: f64, scale: f64) ?apprt.SurfaceSize {
+    const w = width * scale;
+    const h = height * scale;
+    const max: f64 = @floatFromInt(std.math.maxInt(u32));
+    if (!std.math.isFinite(w) or !std.math.isFinite(h) or
+        w < 1 or h < 1 or w > max or h > max) return null;
+    return .{ .width = @intFromFloat(w), .height = @intFromFloat(h) };
+}
+
+test "embedded initial surface dimensions use native pixels" {
+    try std.testing.expectEqual(apprt.SurfaceSize{ .width = 1440, .height = 1024 }, surfaceSizeInPixels(1440, 1024, 1).?);
+    try std.testing.expectEqual(apprt.SurfaceSize{ .width = 2880, .height = 2048 }, surfaceSizeInPixels(1440, 1024, 2).?);
+    try std.testing.expectEqual(@as(?apprt.SurfaceSize, null), surfaceSizeInPixels(0, 600, 1));
+    try std.testing.expectEqual(@as(?apprt.SurfaceSize, null), surfaceSizeInPixels(800, 600, std.math.inf(f64)));
+}
+
 pub const Surface = struct {
     app: *App,
     platform: Platform,
@@ -457,6 +483,12 @@ pub const Surface = struct {
     /// The current title of the surface. The embedded apprt saves this so
     /// that getTitle works without the implementer needing to save it.
     title: ?[:0]const u8 = null,
+
+    /// If greater than zero, the fd for the external termio backend.
+    /// See Options.external_io_fd.
+    external_io_fd: c_int = -1,
+    external_io_consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void = null,
+    external_io_userdata: ?*anyopaque = null,
 
     /// Surface initialization options.
     pub const Options = extern struct {
@@ -499,20 +531,44 @@ pub const Surface = struct {
 
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
+
+        /// If non-negative, the surface uses the external termio
+        /// backend: all terminal IO happens on this fd, no process is
+        /// spawned, and no pty is allocated. Ownership of the fd
+        /// is duplicated by the surface and remains caller-owned. `command`, `env_vars`,
+        /// `working_directory`, `initial_input`, and
+        /// `wait_after_command` are ignored when set.
+        external_io_fd: c_int = -1,
+
+        /// Called from Ghostty's IO reader thread after exactly `bytes` bytes
+        /// have been processed by the VT parser. The callback must be
+        /// thread-safe and must not call back into libghostty.
+        external_io_consumed: ?*const fn (?*anyopaque, usize) callconv(.c) void = null,
+        external_io_userdata: ?*anyopaque = null,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+        const platform = try Platform.init(opts.platform_tag, opts.platform);
         self.* = .{
             .app = app,
-            .platform = try .init(opts.platform_tag, opts.platform),
+            .platform = platform,
             .userdata = opts.userdata,
             .core_surface = undefined,
             .content_scale = .{
                 .x = @floatCast(opts.scale_factor),
                 .y = @floatCast(opts.scale_factor),
             },
-            .size = .{ .width = 800, .height = 600 },
+            // External IO may supply a complete replay immediately. Initialize
+            // the VT grid from the native view instead of parsing that replay
+            // at 800x600 while the first coalesced resize is still pending.
+            .size = if (opts.external_io_fd >= 0)
+                externalSurfaceSize(platform, opts.scale_factor) orelse .{ .width = 800, .height = 600 }
+            else
+                .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
+            .external_io_fd = opts.external_io_fd,
+            .external_io_consumed = opts.external_io_consumed,
+            .external_io_userdata = opts.external_io_userdata,
         };
 
         // Add ourselves to the list of surfaces on the app.
@@ -1209,6 +1265,23 @@ pub const Surface = struct {
             .font_size = font_size,
             .working_directory = working_directory,
             .context = context,
+        };
+    }
+
+    /// Returns the fd for the external termio backend, or null when the
+    /// surface uses the default exec backend. See Options.external_io_fd.
+    pub fn externalIoFd(self: *const Surface) ?std.posix.fd_t {
+        if (self.external_io_fd >= 0) return @intCast(self.external_io_fd);
+        return null;
+    }
+
+    pub fn externalIoConsumed(self: *const Surface) struct {
+        callback: ?*const fn (?*anyopaque, usize) callconv(.c) void,
+        userdata: ?*anyopaque,
+    } {
+        return .{
+            .callback = self.external_io_consumed,
+            .userdata = self.external_io_userdata,
         };
     }
 
